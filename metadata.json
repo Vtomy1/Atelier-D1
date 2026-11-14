@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Diffuser",
+  "description": "Keyless image-to-image and multi-model visual synthesis studio with live model routing, reference transformation, and interactive comparison.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
