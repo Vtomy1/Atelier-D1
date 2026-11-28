@@ -16,6 +16,7 @@ import {
   Loader2,
   ImagePlus,
   Languages,
+  History,
 } from "lucide-react";
 import {
   ASPECT_PRESETS,
@@ -33,6 +34,7 @@ import type {
   GeneratedItem,
   GenerationMode,
   JobProgress,
+  RecentPromptEntry,
   StudioModel,
   StudioView,
   TransformationRecipe,
@@ -40,6 +42,18 @@ import type {
 
 const STORAGE_KEY = "atelier_diffuser_history_v1";
 const AUTO_TRANSLATE_KEY = "atelier_diffuser_auto_translate_v1";
+const RECENT_PROMPTS_KEY = "atelier_diffuser_recent_prompts_v1";
+
+function formatRelativeTime(timestamp: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 60) return "Just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
 
 type CanvasDisplayMode = "slider" | "result" | "side-by-side";
 
@@ -73,6 +87,41 @@ export default function App() {
     }
   });
   const [translationNotice, setTranslationNotice] = useState<string | null>(null);
+  const [showRecentPrompts, setShowRecentPrompts] = useState(true);
+  const [recentPrompts, setRecentPrompts] = useState<RecentPromptEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem(RECENT_PROMPTS_KEY);
+      if (saved) {
+        return JSON.parse(saved) as RecentPromptEntry[];
+      }
+      // Seed from existing generated history if available
+      const savedHistory = localStorage.getItem(STORAGE_KEY);
+      if (savedHistory) {
+        const items = JSON.parse(savedHistory) as GeneratedItem[];
+        const seen = new Set<string>();
+        const seeded: RecentPromptEntry[] = [];
+        for (const item of items) {
+          const text = (item.originalPrompt || item.prompt || "").trim();
+          const key = text.toLowerCase();
+          if (text && !seen.has(key)) {
+            seen.add(key);
+            seeded.push({
+              id: item.id,
+              prompt: text,
+              negativePrompt: item.negativePrompt || "",
+              mode: item.mode,
+              usedAt: item.createdAt,
+            });
+          }
+          if (seeded.length >= 15) break;
+        }
+        return seeded;
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+    return [];
+  });
 
   // Generation parameters
   const [aspectId, setAspectId] = useState<string>("3:2");
@@ -117,6 +166,14 @@ export default function App() {
       // Ignore storage failures
     }
   }, [autoTranslate]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_PROMPTS_KEY, JSON.stringify(recentPrompts.slice(0, 15)));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [recentPrompts]);
 
   // Persist session history safely
   useEffect(() => {
@@ -320,6 +377,22 @@ export default function App() {
 
     await cancelActiveJob();
     setErrorMessage(null);
+
+    const trimmedPrompt = prompt.trim();
+    setRecentPrompts((prev) => {
+      const normalized = trimmedPrompt.toLowerCase();
+      const filtered = prev.filter((item) => item.prompt.trim().toLowerCase() !== normalized);
+      return [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          prompt: trimmedPrompt,
+          negativePrompt: negativePrompt.trim(),
+          mode,
+          usedAt: Date.now(),
+        },
+        ...filtered,
+      ].slice(0, 15);
+    });
 
     const startedAt = Date.now();
     const chosenSeed = overrideSeed !== undefined ? overrideSeed : seed;
@@ -963,6 +1036,95 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              {/* Recent Prompts History */}
+              <div className="pt-2 border-t border-[#1E1E24]">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRecentPrompts((s) => !s)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#F4F4F5] transition-colors cursor-pointer"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>Recent Prompts</span>
+                    <span className="font-mono tabular-nums text-[11px] text-[#71717A]">
+                      ({recentPrompts.length})
+                    </span>
+                    {showRecentPrompts ? (
+                      <ChevronUp className="w-3.5 h-3.5 text-[#71717A]" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-[#71717A]" />
+                    )}
+                  </button>
+
+                  {recentPrompts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRecentPrompts([])}
+                      className="text-[11px] text-[#71717A] hover:text-[#E4E4E7] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                {showRecentPrompts && (
+                  <div className="mt-2.5">
+                    {recentPrompts.length === 0 ? (
+                      <p className="text-[11px] text-[#71717A] py-2">
+                        Submitted prompts will appear here for quick reuse.
+                      </p>
+                    ) : (
+                      <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                        {recentPrompts.map((entry) => {
+                          const isCurrent =
+                            prompt.trim().toLowerCase() === entry.prompt.trim().toLowerCase();
+                          return (
+                            <div
+                              key={entry.id}
+                              className={`group flex items-start justify-between gap-2 rounded-lg border px-2.5 py-2 transition-colors ${
+                                isCurrent
+                                  ? "border-[#2563EB]/70 bg-[#2563EB]/10"
+                                  : "border-[#232329] bg-[#0C0C0E] hover:border-[#3F3F46]"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrompt(entry.prompt);
+                                  if (entry.negativePrompt) {
+                                    setNegativePrompt(entry.negativePrompt);
+                                  }
+                                  setTranslationNotice(null);
+                                }}
+                                className="flex-1 text-left min-w-0 cursor-pointer"
+                              >
+                                <div className="text-xs text-[#E4E4E7] line-clamp-2 leading-snug">
+                                  {entry.prompt}
+                                </div>
+                                <div className="mt-1 text-[10px] font-mono tabular-nums text-[#71717A]">
+                                  {entry.mode === "img2img" ? "Img2Img" : "Txt2Img"} ·{" "}
+                                  {formatRelativeTime(entry.usedAt)}
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRecentPrompts((prev) => prev.filter((p) => p.id !== entry.id))
+                                }
+                                aria-label="Remove prompt from history"
+                                className="p-1 text-[#71717A] hover:text-[#E4E4E7] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shrink-0 cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 

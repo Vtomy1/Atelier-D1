@@ -88,3 +88,11 @@ export interface JobProgress {
   workers: number;
   error?: string;
 }
+
+export interface RecentPromptEntry {
+  id: string;
+  prompt: string;
+  negativePrompt: string;
+  mode: GenerationMode;
+  usedAt: number;
+}
