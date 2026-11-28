@@ -15,6 +15,7 @@ import {
   AlertCircle,
   Loader2,
   ImagePlus,
+  Languages,
 } from "lucide-react";
 import {
   ASPECT_PRESETS,
@@ -38,6 +39,7 @@ import type {
 } from "./types";
 
 const STORAGE_KEY = "atelier_diffuser_history_v1";
+const AUTO_TRANSLATE_KEY = "atelier_diffuser_auto_translate_v1";
 
 type CanvasDisplayMode = "slider" | "result" | "side-by-side";
 
@@ -61,6 +63,16 @@ export default function App() {
     "blurry, distorted anatomy, low resolution, watermark, text overlay, oversaturated artifacts"
   );
   const [enhancingPrompt, setEnhancingPrompt] = useState(false);
+  const [translatingPrompt, setTranslatingPrompt] = useState(false);
+  const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTO_TRANSLATE_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [translationNotice, setTranslationNotice] = useState<string | null>(null);
 
   // Generation parameters
   const [aspectId, setAspectId] = useState<string>("3:2");
@@ -97,6 +109,14 @@ export default function App() {
     () => ASPECT_PRESETS.find((a) => a.id === aspectId) ?? ASPECT_PRESETS[0],
     [aspectId]
   );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUTO_TRANSLATE_KEY, String(autoTranslate));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [autoTranslate]);
 
   // Persist session history safely
   useEffect(() => {
@@ -221,10 +241,52 @@ export default function App() {
       }
       if (data.enhancedPrompt) setPrompt(data.enhancedPrompt);
       if (data.negativePrompt) setNegativePrompt(data.negativePrompt);
+      setTranslationNotice(null);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Could not enhance prompt");
     } finally {
       setEnhancingPrompt(false);
+    }
+  };
+
+  const handleTranslatePrompt = async () => {
+    if (translatingPrompt || !prompt.trim()) return;
+    setTranslatingPrompt(true);
+    setErrorMessage(null);
+    setTranslationNotice(null);
+
+    try {
+      const resp = await fetch("/api/translate-prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, negativePrompt }),
+      });
+
+      const data = (await resp.json()) as {
+        translatedPrompt?: string;
+        translatedNegativePrompt?: string;
+        detectedLanguage?: string;
+        wasTranslated?: boolean;
+        error?: string;
+      };
+
+      if (!resp.ok) {
+        throw new Error(data.error || "Prompt translation failed");
+      }
+
+      if (data.wasTranslated && data.translatedPrompt) {
+        setPrompt(data.translatedPrompt);
+        if (data.translatedNegativePrompt) {
+          setNegativePrompt(data.translatedNegativePrompt);
+        }
+        setTranslationNotice(`Translated from ${data.detectedLanguage || "source language"} to English`);
+      } else {
+        setTranslationNotice("Prompt is already in English");
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not translate prompt");
+    } finally {
+      setTranslatingPrompt(false);
     }
   };
 
@@ -296,6 +358,7 @@ export default function App() {
           sourceImageBase64: preparedSource?.base64,
           denoisingStrength,
           postProcessing: postProcessor !== "none" ? [postProcessor] : [],
+          autoTranslate,
         }),
       });
 
@@ -307,6 +370,9 @@ export default function App() {
         seed?: string;
         width?: number;
         height?: number;
+        wasTranslated?: boolean;
+        detectedLanguage?: string;
+        translatedPrompt?: string;
         error?: string;
       };
 
@@ -314,12 +380,25 @@ export default function App() {
         throw new Error(data.error || "Generation request failed");
       }
 
+      const rawOriginalPrompt = prompt.trim();
+      const effectivePrompt = data.translatedPrompt?.trim() || rawOriginalPrompt;
+      const wasTranslated = Boolean(data.wasTranslated);
+      const detectedLanguage = data.detectedLanguage;
+
+      if (wasTranslated && detectedLanguage) {
+        setTranslationNotice(`Auto-translated from ${detectedLanguage} to English for generation`);
+      } else {
+        setTranslationNotice(null);
+      }
+
       // Immediate completion (e.g. direct fast draft engine)
       if (data.status === "completed" && data.imageDataUrl) {
         const item: GeneratedItem = {
           id: `${Date.now()}`,
           mode,
-          prompt: prompt.trim(),
+          prompt: effectivePrompt,
+          originalPrompt: wasTranslated ? rawOriginalPrompt : undefined,
+          detectedLanguage: wasTranslated ? detectedLanguage : undefined,
           negativePrompt: negativePrompt.trim(),
           model: data.model || "Fast Draft",
           seed: data.seed || chosenSeed || "",
@@ -381,7 +460,9 @@ export default function App() {
             const item: GeneratedItem = {
               id: jobId,
               mode,
-              prompt: prompt.trim(),
+              prompt: effectivePrompt,
+              originalPrompt: wasTranslated ? rawOriginalPrompt : undefined,
+              detectedLanguage: wasTranslated ? detectedLanguage : undefined,
               negativePrompt: negativePrompt.trim(),
               model: pollData.model || selectedModelId,
               seed: pollData.seed || chosenSeed || "",
@@ -785,30 +866,48 @@ export default function App() {
 
             {/* Prompt & Style Direction */}
             <div className="space-y-3 pb-6 border-b border-[#232329]">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <label htmlFor="studio-prompt" className="text-xs font-semibold text-[#E4E4E7]">
                   Visual Prompt
                 </label>
-                <button
-                  type="button"
-                  onClick={handleEnhancePrompt}
-                  disabled={enhancingPrompt}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#60A5FA] hover:text-[#93C5FD] transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {enhancingPrompt ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Wand2 className="w-3.5 h-3.5" />
-                  )}
-                  {enhancingPrompt ? "Directing..." : "Enhance Prompt"}
-                </button>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleTranslatePrompt}
+                    disabled={translatingPrompt || !prompt.trim()}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#F4F4F5] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+                  >
+                    {translatingPrompt ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Languages className="w-3.5 h-3.5" />
+                    )}
+                    {translatingPrompt ? "Translating..." : "Translate"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleEnhancePrompt}
+                    disabled={enhancingPrompt}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#60A5FA] hover:text-[#93C5FD] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {enhancingPrompt ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5" />
+                    )}
+                    {enhancingPrompt ? "Directing..." : "Enhance"}
+                  </button>
+                </div>
               </div>
 
               <textarea
                 id="studio-prompt"
                 rows={4}
                 value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
+                onChange={(e) => {
+                  setPrompt(e.target.value);
+                  if (translationNotice) setTranslationNotice(null);
+                }}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
@@ -817,11 +916,35 @@ export default function App() {
                 }}
                 placeholder={
                   mode === "img2img"
-                    ? "Describe the lighting, material, or artistic shift to apply to your image..."
-                    : "Describe subject, lighting, camera lens, material textures, and composition..."
+                    ? "Describe in any language the lighting, material, or artistic shift to apply..."
+                    : "Describe in any language: subject, lighting, camera lens, and composition..."
                 }
                 className="w-full rounded-lg border border-[#27272E] bg-[#0C0C0E] px-3 py-2.5 text-sm text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#2563EB] resize-y leading-relaxed"
               />
+
+              {/* Auto-Translate to English Toggle */}
+              <div className="flex items-center justify-between gap-3 pt-0.5">
+                <label
+                  htmlFor="auto-translate-toggle"
+                  className="flex items-center gap-2.5 text-xs text-[#D4D4D8] cursor-pointer select-none"
+                >
+                  <input
+                    id="auto-translate-toggle"
+                    type="checkbox"
+                    checked={autoTranslate}
+                    onChange={(e) => setAutoTranslate(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-[#3F3F46] bg-[#0C0C0E] accent-[#2563EB] cursor-pointer"
+                  />
+                  <span>Auto-translate to English</span>
+                </label>
+                <span className="text-[11px] text-[#71717A] whitespace-nowrap">
+                  Improves model accuracy
+                </span>
+              </div>
+
+              {translationNotice && (
+                <p className="text-[11px] text-[#93C5FD] leading-snug">{translationNotice}</p>
+              )}
 
               {/* Style Modifier Buttons */}
               <div>
@@ -1275,9 +1398,16 @@ export default function App() {
                     </div>
                   )}
 
-                  <p className="mt-3 text-xs text-[#A1A1AA] text-center max-w-2xl mx-auto leading-relaxed">
-                    {activeResult.prompt}
-                  </p>
+                  <div className="mt-3 text-center max-w-2xl mx-auto space-y-1">
+                    {activeResult.originalPrompt && activeResult.detectedLanguage && (
+                      <p className="text-[11px] text-[#93C5FD]">
+                        Translated from {activeResult.detectedLanguage}: “{activeResult.originalPrompt}”
+                      </p>
+                    )}
+                    <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                      {activeResult.prompt}
+                    </p>
+                  </div>
                 </div>
               ) : (
                 <div className="w-full max-w-3xl">

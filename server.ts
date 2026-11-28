@@ -2,7 +2,7 @@ import "dotenv/config";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -323,6 +323,147 @@ async function startServer() {
     }
   });
 
+  interface TranslationResult {
+    translatedPrompt: string;
+    translatedNegativePrompt?: string;
+    detectedLanguage: string;
+    wasTranslated: boolean;
+    source: string;
+  }
+
+  async function translatePromptToEnglish(
+    rawPrompt: string,
+    rawNegativePrompt?: string
+  ): Promise<TranslationResult> {
+    const promptText = rawPrompt.trim();
+    const negText = (rawNegativePrompt || "").trim();
+
+    if (!promptText) {
+      return {
+        translatedPrompt: promptText,
+        translatedNegativePrompt: negText || undefined,
+        detectedLanguage: "English",
+        wasTranslated: false,
+        source: "none",
+      };
+    }
+
+    if (geminiClient) {
+      try {
+        const response = await geminiClient.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: `Detect the language of the visual image-generation prompt (and optional negative prompt). If it is already natural English, set wasTranslated to false and return the exact original text unchanged. If it is in another language or mixes non-English words, translate it faithfully into natural, descriptive English optimized for image-diffusion models while preserving every artistic, stylistic, camera, and subject detail.
+
+Prompt: ${JSON.stringify(promptText)}
+Negative Prompt: ${JSON.stringify(negText)}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                detectedLanguage: {
+                  type: Type.STRING,
+                  description: "Detected primary language name in English, e.g. English, Spanish, Japanese, Arabic.",
+                },
+                wasTranslated: {
+                  type: Type.BOOLEAN,
+                  description: "True only if translation from a non-English language was performed.",
+                },
+                translatedPrompt: {
+                  type: Type.STRING,
+                  description: "The prompt in natural English.",
+                },
+                translatedNegativePrompt: {
+                  type: Type.STRING,
+                  description: "The negative prompt in natural English, or empty string if none.",
+                },
+              },
+              required: ["detectedLanguage", "wasTranslated", "translatedPrompt"],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text || "{}").trim()) as {
+          detectedLanguage?: string;
+          wasTranslated?: boolean;
+          translatedPrompt?: string;
+          translatedNegativePrompt?: string;
+        };
+
+        if (parsed.translatedPrompt && parsed.translatedPrompt.trim()) {
+          return {
+            translatedPrompt: parsed.translatedPrompt.trim(),
+            translatedNegativePrompt:
+              parsed.translatedNegativePrompt?.trim() || negText || undefined,
+            detectedLanguage: parsed.detectedLanguage?.trim() || "English",
+            wasTranslated: Boolean(parsed.wasTranslated),
+            source: "gemini-4-hydrogen",
+          };
+        }
+      } catch (err) {
+        console.warn("Gemini translation fallback triggered:", err);
+      }
+    }
+
+    // Keyless public fallback translator if Gemini is unavailable
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(promptText)}`;
+      const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (resp.ok) {
+        const data = (await resp.json()) as [Array<[string, string]>, unknown, string];
+        const translated = (data?.[0] || []).map((seg) => seg[0]).join("").trim();
+        const langCode = typeof data?.[2] === "string" ? data[2] : "en";
+        const isEnglish = langCode.toLowerCase().startsWith("en");
+
+        let translatedNeg = negText;
+        if (negText && !isEnglish) {
+          const negUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(negText)}`;
+          const negResp = await fetch(negUrl, { signal: AbortSignal.timeout(4000) });
+          if (negResp.ok) {
+            const negData = (await negResp.json()) as [Array<[string, string]>];
+            const negOut = (negData?.[0] || []).map((seg) => seg[0]).join("").trim();
+            if (negOut) translatedNeg = negOut;
+          }
+        }
+
+        return {
+          translatedPrompt: !isEnglish && translated ? translated : promptText,
+          translatedNegativePrompt: translatedNeg || undefined,
+          detectedLanguage: isEnglish ? "English" : langCode.toUpperCase(),
+          wasTranslated: !isEnglish && Boolean(translated) && translated.toLowerCase() !== promptText.toLowerCase(),
+          source: "gtx-fallback",
+        };
+      }
+    } catch (err) {
+      console.warn("Fallback translator failed:", err);
+    }
+
+    return {
+      translatedPrompt: promptText,
+      translatedNegativePrompt: negText || undefined,
+      detectedLanguage: "English",
+      wasTranslated: false,
+      source: "passthrough",
+    };
+  }
+
+  // On-demand prompt translation endpoint
+  app.post("/api/translate-prompt", async (req, res) => {
+    const { prompt, negativePrompt } = req.body as {
+      prompt?: string;
+      negativePrompt?: string;
+    };
+
+    if (!prompt || !prompt.trim()) {
+      res.status(400).json({ error: "Enter a prompt to translate." });
+      return;
+    }
+
+    const result = await translatePromptToEnglish(prompt, negativePrompt);
+    res.json(result);
+  });
+
   // Optional prompt enhancement using Gemini 4 Hydrogen (free-tier text/vision model)
   app.post("/api/enhance-prompt", async (req, res) => {
     const { prompt, mode, styleHint, sourceImageBase64 } = req.body as {
@@ -376,14 +517,14 @@ async function startServer() {
 
       const instruction =
         mode === "img2img"
-          ? `You are an expert visual director crafting a diffusion image-to-image prompt. ${
+          ? `You are an expert visual director crafting a diffusion image-to-image prompt in English. ${
               sourceImageBase64 ? "Examine the reference image and preserve its core composition while applying the user's transformation goal." : ""
-            } User goal: "${userText || "elevate lighting and visual craft"}". ${
+            } User goal (translate to English if written in another language): "${userText || "elevate lighting and visual craft"}". ${
               styleHint ? `Style direction: ${styleHint}.` : ""
-            } Respond in strict JSON with two keys: "enhancedPrompt" (40-75 words, vivid lighting, lens, materials, composition, no buzzwords like 8k masterpiece) and "negativePrompt" (12-20 comma-separated terms to avoid).`
-          : `You are an expert visual director crafting a diffusion text-to-image prompt. User idea: "${userText}". ${
+            } Respond in strict JSON with two keys: "enhancedPrompt" (40-75 words in English, vivid lighting, lens, materials, composition, no buzzwords like 8k masterpiece) and "negativePrompt" (12-20 comma-separated English terms to avoid).`
+          : `You are an expert visual director crafting a diffusion text-to-image prompt in English. User idea (translate to English if written in another language): "${userText}". ${
               styleHint ? `Style direction: ${styleHint}.` : ""
-            } Respond in strict JSON with two keys: "enhancedPrompt" (40-75 words, vivid lighting, lens, materials, composition, no buzzwords) and "negativePrompt" (12-20 comma-separated terms to avoid).`;
+            } Respond in strict JSON with two keys: "enhancedPrompt" (40-75 words in English, vivid lighting, lens, materials, composition, no buzzwords) and "negativePrompt" (12-20 comma-separated English terms to avoid).`;
 
       parts.push({ text: instruction });
 
@@ -432,6 +573,7 @@ async function startServer() {
         sourceImageBase64,
         denoisingStrength = 0.6,
         postProcessing = [],
+        autoTranslate = false,
       } = req.body as {
         prompt?: string;
         negativePrompt?: string;
@@ -445,11 +587,37 @@ async function startServer() {
         sourceImageBase64?: string;
         denoisingStrength?: number;
         postProcessing?: string[];
+        autoTranslate?: boolean;
       };
 
       if (!prompt || !prompt.trim()) {
         res.status(400).json({ error: "Please enter a visual prompt before generating." });
         return;
+      }
+
+      let effectivePrompt = prompt.trim();
+      let effectiveNegativePrompt = negativePrompt?.trim() || "";
+      let translationMeta: {
+        wasTranslated: boolean;
+        detectedLanguage: string;
+        translatedPrompt: string;
+      } = {
+        wasTranslated: false,
+        detectedLanguage: "English",
+        translatedPrompt: effectivePrompt,
+      };
+
+      if (autoTranslate) {
+        const translated = await translatePromptToEnglish(effectivePrompt, effectiveNegativePrompt);
+        effectivePrompt = translated.translatedPrompt;
+        if (translated.translatedNegativePrompt !== undefined) {
+          effectiveNegativePrompt = translated.translatedNegativePrompt;
+        }
+        translationMeta = {
+          wasTranslated: translated.wasTranslated,
+          detectedLanguage: translated.detectedLanguage,
+          translatedPrompt: effectivePrompt,
+        };
       }
 
       const width = clampDimension(rawWidth, 512);
@@ -459,7 +627,7 @@ async function startServer() {
       // Direct fast lane for Pollinations Sana (Text-to-Image only)
       if (modelId === "pollinations/sana" && !isImg2Img) {
         try {
-          const encoded = encodeURIComponent(prompt.trim());
+          const encoded = encodeURIComponent(effectivePrompt);
           const seedParam = seed && seed.trim() ? `&seed=${encodeURIComponent(seed.trim())}` : `&seed=${Math.floor(Math.random() * 1000000)}`;
           const url = `https://image.pollinations.ai/prompt/${encoded}?model=sana&width=${width}&height=${height}&nologo=true${seedParam}`;
           const pollResp = await fetch(url, { signal: AbortSignal.timeout(25000) });
@@ -475,6 +643,7 @@ async function startServer() {
               seed: seed || "random",
               width,
               height,
+              ...translationMeta,
             });
             return;
           }
@@ -512,8 +681,8 @@ async function startServer() {
       }
 
       const job = await submitHordeJob({
-        prompt,
-        negativePrompt,
+        prompt: effectivePrompt,
+        negativePrompt: effectiveNegativePrompt,
         models: targetModels,
         width,
         height,
@@ -533,6 +702,7 @@ async function startServer() {
         requestedModels: targetModels,
         width,
         height,
+        ...translationMeta,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to start generation";

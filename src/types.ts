@@ -64,6 +64,8 @@ export interface GeneratedItem {
   id: string;
   mode: GenerationMode;
   prompt: string;
+  originalPrompt?: string;
+  detectedLanguage?: string;
   negativePrompt: string;
   model: string;
   seed: string;
